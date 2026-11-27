@@ -75,13 +75,21 @@ def cuda_pfade_setzen():
 def lade_modell(cfg):
     cuda_pfade_setzen()
     from faster_whisper import WhisperModel
+    def bauen(**kw):
+        try:
+            # Modell liegt schon auf der Platte: ganz ohne Internetanfrage laden
+            return WhisperModel(cfg["modell"], local_files_only=True, **kw)
+        except Exception:
+            # erster Start mit diesem Modell: einmalig herunterladen
+            return WhisperModel(cfg["modell"], **kw)
+
     try:
-        m = WhisperModel(cfg["modell"], device="cuda", compute_type="float16")
+        m = bauen(device="cuda", compute_type="float16")
         logging.info("Modell %s auf der Grafikkarte geladen", cfg["modell"])
         return m
     except Exception as e:
         logging.warning("Grafikkarte nicht nutzbar (%s), nehme CPU", e)
-        return WhisperModel(cfg["modell"], device="cpu", compute_type="int8")
+        return bauen(device="cpu", compute_type="int8")
 
 
 def transkribiere(modell, audio, cfg, schnell=False):
