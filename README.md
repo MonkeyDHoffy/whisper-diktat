@@ -54,3 +54,7 @@ Alles Wichtige steht im Bedienfenster. Weitere Optionen (z. B. die Wortlisten de
 - Bei „Mikrofon offen halten“ bleibt das Mikrofon geöffnet, damit der Satzanfang nicht fehlt. Aufgezeichnet wird nur, solange die Taste gehalten wird.
 - Der Text wird über die Zwischenablage eingefügt; ihr vorheriger Inhalt wird danach wiederhergestellt.
 - In Fenstern, die als Administrator laufen, kommen Taste und Einfügen nicht an.
+
+## Lizenz
+
+MIT, siehe [LICENSE](LICENSE).
