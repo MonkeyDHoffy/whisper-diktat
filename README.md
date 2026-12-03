@@ -4,7 +4,17 @@
 
 Lokales Diktieren für Windows und macOS: Taste (oder Maustaste) halten, sprechen, loslassen – der Text landet dort, wo der Cursor steht. Die Erkennung läuft mit Whisper komplett auf dem eigenen Rechner: kein Abo, kein Limit, keine Cloud.
 
+## So funktioniert es
+
+1. Installieren (siehe unten) – das Bedienfenster öffnet sich, der Punkt oben wird grün, sobald das Modell geladen ist.
+2. Irgendwo hinklicken, wo man tippen kann (Browser, Chat, Editor …).
+3. Diktiertaste **halten**, sprechen, **loslassen**. Der Text erscheint an der Schreibmarke.
+
+Das Diktat läuft im Hintergrund weiter, auch wenn das Bedienfenster geschlossen ist. Beenden geht über das Symbol im Infobereich (Windows) bzw. in der Menüleiste (macOS) oder im Bedienfenster über „Diktat beenden“.
+
 ## Installation
+
+Platzbedarf: rund 2 GB (Programm und Sprachmodell), mit Nvidia-Grafikkarte etwa 4 GB.
 
 ### Windows
 
@@ -78,15 +88,42 @@ Alles Wichtige steht im Bedienfenster; Änderungen werden ohne Neustart übernom
 - Windows: In Fenstern, die als Administrator laufen, kommen Taste und Einfügen nicht an.
 - Ohne Grafikkarte bzw. Apple-Chip ist die Live-Vorschau rechenintensiv; sie lässt sich im Fenster abschalten.
 
+## Wenn etwas nicht klappt
+
+- **Taste reagiert nicht:** Im Bedienfenster prüfen, ob „Diktat läuft“ (grün) dasteht und der Haken „Diktat eingeschaltet“ gesetzt ist. Unter macOS die Freigaben *Eingabeüberwachung* und *Bedienungshilfen* kontrollieren und das Diktat danach neu starten.
+- **Es kommt kein oder falscher Text:** Unter *Allgemein* das richtige Mikrofon wählen. Eigennamen und Fachbegriffe bei „Eigene Begriffe“ eintragen.
+- **Die Erkennung ist langsam:** In der Kopfzeile steht, worauf gerechnet wird. Bei „Prozessor“ ein kleineres Modell wählen und die Live-Vorschau abschalten.
+- **Genauer nachsehen:** Rechtsklick auf das Symbol im Infobereich → „Protokoll öffnen“ (Datei `diktat.log` im Programmordner).
+
+## Deinstallieren
+
+Im Bedienfenster den Haken „Beim Anmelden automatisch starten“ entfernen, speichern und das Diktat beenden. Dann löschen:
+
+- **Windows:** den Ordner `%USERPROFILE%\WhisperDiktat` und die Verknüpfungen „Whisper-Diktat“ auf dem Desktop und im Startmenü
+- **macOS:** den Ordner `~/WhisperDiktat` und `~/Applications/Whisper-Diktat.app`
+- Die heruntergeladenen Sprachmodelle liegen im Hugging-Face-Cache: `%USERPROFILE%\.cache\huggingface` bzw. `~/.cache/huggingface`
+
 ## Von Hand installieren
+
+Windows (PowerShell):
+
+```powershell
+git clone https://github.com/MonkeyDHoffy/whisper-diktat.git
+cd whisper-diktat
+python -m venv venv
+venv\Scripts\python -m pip install -r requirements.txt
+venv\Scripts\python -m pip install -r requirements-nvidia.txt   # nur mit Nvidia-Grafikkarte
+venv\Scripts\pythonw einstellungen.py
+```
+
+macOS (Terminal):
 
 ```bash
 git clone https://github.com/MonkeyDHoffy/whisper-diktat.git
 cd whisper-diktat
-python -m venv venv
-venv/Scripts/python -m pip install -r requirements.txt   # macOS: venv/bin/python
-venv/Scripts/python -m pip install -r requirements-nvidia.txt   # nur Windows mit Nvidia-Karte
-venv/Scripts/pythonw einstellungen.py                    # macOS: venv/bin/python einstellungen.py
+python3 -m venv venv
+venv/bin/python -m pip install -r requirements.txt
+venv/bin/python einstellungen.py
 ```
 
 ## Aufbau
