@@ -1,278 +1,355 @@
-"""Whisper-Diktat: kleines Bedienfenster (Status, An/Aus, Einstellungen).
+"""Whisper-Diktat: Bedienfenster (Status, An/Aus, Tasten, Sprachbefehle, Verlauf).
 Speichert in config.json; das laufende Diktat uebernimmt Aenderungen automatisch."""
-import ctypes
 import json
-import subprocess
+import queue
 import sys
-import threading
 import tkinter as tk
-import winreg
 from tkinter import ttk
 
-from diktat import CONFIG_DATEI, ORDNER, lade_config
+import plattform
+from diktat import STANDARD, STATUS_DATEI, VERLAUF_DATEI, lade_config, lade_verlauf, schreibe_config
+from plattform import MAC, ORDNER, anzeige
 
-AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-AUTOSTART_NAME = "WhisperDiktat"
-PYTHONW = ORDNER / "venv" / "Scripts" / "pythonw.exe"
-STARTBEFEHL = f'"{PYTHONW}" "{ORDNER / "diktat.py"}"'
-SPRACHEN = {"Deutsch": "de", "Englisch": "en", "Automatisch erkennen": None}
+SPRACHEN = {"Deutsch": "de", "Englisch": "en", "Französisch": "fr", "Spanisch": "es", "Italienisch": "it",
+            "Automatisch erkennen": None}
 MODELLE = ["large-v3-turbo", "large-v3", "medium", "small"]
-STANDARD_MIK = "Windows-Standardgerät"
+STANDARD_MIK = "Standardgerät des Systems"
+PAUSE = ORDNER / "pause.flag"
 
-
-def autostart_an():
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as k:
-            winreg.QueryValueEx(k, AUTOSTART_NAME)
-            return True
-    except OSError:
-        return False
-
-
-def autostart_setzen(an):
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_SET_VALUE) as k:
-        if an:
-            winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ, STARTBEFEHL)
-        else:
-            try:
-                winreg.DeleteValue(k, AUTOSTART_NAME)
-            except OSError:
-                pass
+# (Schluessel, Beschriftung); "hotkey"/"hotkey2" liegen direkt in der config, der Rest unter "tasten"
+TASTEN = [("hotkey", "Diktieren"),
+          ("hotkey2", "Diktieren (zweite Taste)"),
+          ("an_aus", "Diktat ein-/ausschalten"),
+          ("abbrechen", "Aufnahme verwerfen"),
+          ("loeschen", "Letztes Diktat löschen"),
+          ("nochmal", "Letztes Diktat noch einmal einfügen"),
+          ("fenster", "Dieses Fenster öffnen")]
+BEFEHLE = [("enter", "Enter"), ("neue_zeile", "Neue Zeile"), ("loeschen", "Löschen"),
+           ("kopieren", "Kopieren"), ("einfuegen", "Einfügen"), ("ausschneiden", "Ausschneiden"),
+           ("alles_markieren", "Alles markieren")]
 
 
 def mikrofone():
     import sounddevice as sd
     apis = sd.query_hostapis()
-    return [d["name"] for d in sd.query_devices()
-            if d["max_input_channels"] > 0 and apis[d["hostapi"]]["name"] == "MME"
-            and "Soundmapper" not in d["name"]]
-
-
-def diktat_laeuft():
-    k = ctypes.windll.kernel32
-    h = k.OpenMutexW(0x00100000, False, "WhisperDiktatEinzelinstanz")
-    if h:
-        k.CloseHandle(h)
-    return bool(h)
+    namen = []
+    for d in sd.query_devices():
+        # Windows meldet jedes Geraet mehrfach (je Audio-Schnittstelle): nur eine davon zeigen
+        if d["max_input_channels"] > 0 and (not plattform.WIN or apis[d["hostapi"]]["name"] == "MME") \
+                and "Soundmapper" not in d["name"] and d["name"] not in namen:
+            namen.append(d["name"])
+    return namen
 
 
 def diktat_starten():
     # eine zweite Instanz beendet sich selbst, der Aufruf ist also immer sicher
-    subprocess.Popen([str(PYTHONW), str(ORDNER / "diktat.py")], cwd=str(ORDNER))
-
-
-APP_ID = "WhisperDiktat.Fenster"
-
-
-def verknuepfungen_anlegen():
-    """Legt Startmenue- und Desktop-Verknuepfung mit der App-Kennung des Fensters an.
-    Nur damit ordnet Windows das Fenster der Verknuepfung zu, und 'An Taskleiste anheften'
-    startet spaeter wirklich dieses Fenster statt des nackten Python."""
-    import os
-    from pathlib import Path
-    try:
-        import pythoncom
-        from win32com.propsys import propsys, pscon
-        from win32com.shell import shell, shellcon
-    except ImportError:
-        return
-    ziele = [
-        Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Whisper-Diktat.lnk",
-        Path(shell.SHGetFolderPath(0, shellcon.CSIDL_DESKTOPDIRECTORY, None, 0)) / "Whisper-Diktat.lnk",
-    ]
-    marke = ORDNER / "verknuepfung.ok"
-    if marke.exists() and all(z.exists() for z in ziele[:1]):
-        return
-    try:
-        for ziel in ziele:
-            link = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None,
-                                              pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
-            link.SetPath(str(PYTHONW))
-            link.SetArguments(f'"{ORDNER / "einstellungen.py"}"')
-            link.SetWorkingDirectory(str(ORDNER))
-            link.SetIconLocation(str(ORDNER / "symbol.ico"), 0)
-            link.SetDescription("Whisper-Diktat")
-            eigenschaften = link.QueryInterface(propsys.IID_IPropertyStore)
-            eigenschaften.SetValue(pscon.PKEY_AppUserModel_ID, propsys.PROPVARIANTType(APP_ID))
-            eigenschaften.Commit()
-            link.QueryInterface(pythoncom.IID_IPersistFile).Save(str(ziel), 0)
-        marke.write_text("")
-    except Exception:
-        pass
-
-
-def schreibe(cfg):
-    CONFIG_DATEI.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    plattform.starten("diktat.py")
 
 
 def main():
-    # eigenes Taskleisten-Symbol statt des Python-Symbols
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
-    verknuepfungen_anlegen()
+    plattform.fenster_vorbereiten()
     cfg = lade_config()
     diktat_starten()
 
     w = tk.Tk()
     w.title("Whisper-Diktat")
     w.resizable(False, False)
-    symbol = ORDNER / "symbol.ico"
-    if symbol.exists():
-        w.iconbitmap(str(symbol))
+    plattform.fenster_symbol(w)
     f = ttk.Frame(w, padding=16)
     f.grid()
+    fett = ("TkDefaultFont", 11, "bold")
+    grau = "#666666"
+    hinweis = tk.StringVar()
+    meldungen = queue.Queue()  # aus anderen Threads: Funktionen, die im Fenster-Thread laufen sollen
 
     # ---------- Kopf: Status und Schalter ----------
     kopf = ttk.Frame(f)
-    kopf.grid(row=0, column=0, columnspan=2, sticky="ew")
+    kopf.grid(row=0, column=0, sticky="ew")
     punkt = tk.Canvas(kopf, width=16, height=16, highlightthickness=0)
-    punkt.grid(row=0, column=0, padx=(0, 8))
+    punkt.grid(row=0, column=0, rowspan=2, padx=(0, 8))
     kreis = punkt.create_oval(2, 2, 14, 14, fill="#888", outline="")
     statustext = tk.StringVar()
-    ttk.Label(kopf, textvariable=statustext, font=("Segoe UI", 11, "bold")).grid(row=0, column=1, sticky="w")
+    geraettext = tk.StringVar()
+    ttk.Label(kopf, textvariable=statustext, font=fett).grid(row=0, column=1, sticky="w")
+    ttk.Label(kopf, textvariable=geraettext, foreground=grau).grid(row=1, column=1, sticky="w")
     kopf.columnconfigure(1, weight=1)
     startknopf = ttk.Button(kopf, width=16)
-    startknopf.grid(row=0, column=2, padx=(12, 0))
+    startknopf.grid(row=0, column=2, rowspan=2, padx=(12, 0))
 
     aktiv = tk.BooleanVar(value=cfg["aktiv"])
 
     def aktiv_geklickt():
         aktuell = lade_config()
         aktuell["aktiv"] = aktiv.get()
-        schreibe(aktuell)
-        cfg["aktiv"] = aktiv.get()
+        schreibe_config(aktuell)
 
     ttk.Checkbutton(f, text="Diktat eingeschaltet (Taste reagiert)", variable=aktiv,
-                    command=aktiv_geklickt).grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
-    ttk.Separator(f).grid(row=2, column=0, columnspan=2, sticky="ew", pady=12)
+                    command=aktiv_geklickt).grid(row=1, column=0, sticky="w", pady=(8, 10))
 
     def start_oder_stopp():
-        if diktat_laeuft():
+        if plattform.diktat_laeuft():
             (ORDNER / "beenden.flag").write_text("")
         else:
             diktat_starten()
 
     startknopf.config(command=start_oder_stopp)
 
-    def status_aktualisieren():
-        laeuft = diktat_laeuft()
-        try:
-            an = lade_config()["aktiv"]
-        except Exception:
-            an = True
-        if aktiv.get() != an:  # z. B. ueber das Symbol im Infobereich umgeschaltet
-            aktiv.set(an)
-        if not laeuft:
-            farbe, text = "#888888", "Diktat läuft nicht"
-        elif an:
-            farbe, text = "#3caa5a", "Diktat läuft"
-        else:
-            farbe, text = "#d09a20", "Diktat läuft, ist aber ausgeschaltet"
-        punkt.itemconfig(kreis, fill=farbe)
-        statustext.set(text)
-        startknopf.config(text="Diktat beenden" if laeuft else "Diktat starten")
-        w.after(1000, status_aktualisieren)
+    reiter = ttk.Notebook(f)
+    reiter.grid(row=2, column=0, sticky="nsew")
 
-    # ---------- Einstellungen ----------
-    zeile = 3
+    def seite(titel):
+        rahmen = ttk.Frame(reiter, padding=12)
+        reiter.add(rahmen, text=titel)
+        return rahmen
 
-    def label(text):
-        ttk.Label(f, text=text).grid(row=zeile, column=0, sticky="w", pady=5, padx=(0, 12))
+    # ---------- Reiter: Allgemein ----------
+    allg = seite("Allgemein")
+    zeile = [0]
 
-    label("Taste")
-    taste = tk.StringVar(value=cfg["hotkey"])
-    tf = ttk.Frame(f)
-    tf.grid(row=zeile, column=1, sticky="w")
-    ttk.Entry(tf, textvariable=taste, width=18).grid(row=0, column=0)
-    hinweis = tk.StringVar()
+    def feld(text, widget_bauen):
+        ttk.Label(allg, text=text).grid(row=zeile[0], column=0, sticky="w", pady=5, padx=(0, 12))
+        widget_bauen().grid(row=zeile[0], column=1, sticky="w")
+        zeile[0] += 1
 
-    def aufnehmen():
-        import keyboard
-        hinweis.set("Jetzt Taste (oder Maustaste) drücken ...")
-
-        def warte():
-            k = keyboard.read_hotkey(suppress=False)
-            taste.set(k)
-            hinweis.set(f"Erkannt: {k}")
-        threading.Thread(target=warte, daemon=True).start()
-
-    ttk.Button(tf, text="Taste aufnehmen", command=aufnehmen).grid(row=0, column=1, padx=6)
-    zeile += 1
-
-    label("Auslösen")
     modus = tk.StringVar(value=cfg["modus"])
-    mf = ttk.Frame(f)
-    mf.grid(row=zeile, column=1, sticky="w")
-    ttk.Radiobutton(mf, text="Halten und sprechen", variable=modus, value="halten").grid(row=0, column=0)
-    ttk.Radiobutton(mf, text="Drücken = Start / Stopp", variable=modus, value="umschalten").grid(row=0, column=1, padx=10)
-    zeile += 1
 
-    label("Sprache")
+    def modus_bauen():
+        mf = ttk.Frame(allg)
+        ttk.Radiobutton(mf, text="Halten und sprechen", variable=modus, value="halten").grid(row=0, column=0)
+        ttk.Radiobutton(mf, text="Drücken = Start / Stopp", variable=modus, value="umschalten").grid(row=0, column=1, padx=10)
+        return mf
+
+    feld("Auslösen", modus_bauen)
     sprache = tk.StringVar(value=next((n for n, c in SPRACHEN.items() if c == cfg["sprache"]), "Deutsch"))
-    ttk.Combobox(f, textvariable=sprache, values=list(SPRACHEN), state="readonly", width=30).grid(row=zeile, column=1, sticky="w")
-    zeile += 1
-
-    label("Mikrofon")
+    feld("Sprache", lambda: ttk.Combobox(allg, textvariable=sprache, values=list(SPRACHEN), state="readonly", width=30))
     mik = tk.StringVar(value=cfg["mikrofon"] or STANDARD_MIK)
-    ttk.Combobox(f, textvariable=mik, values=[STANDARD_MIK] + mikrofone(), state="readonly", width=38).grid(row=zeile, column=1, sticky="w")
-    zeile += 1
-
-    label("Modell")
+    try:
+        mik_liste = mikrofone()
+    except Exception:
+        mik_liste = []
+    feld("Mikrofon", lambda: ttk.Combobox(allg, textvariable=mik, values=[STANDARD_MIK] + mik_liste, state="readonly", width=38))
     modell = tk.StringVar(value=cfg["modell"])
-    ttk.Combobox(f, textvariable=modell, values=MODELLE, state="readonly", width=30).grid(row=zeile, column=1, sticky="w")
-    zeile += 1
-
-    label("Eigene Begriffe")
+    feld("Modell", lambda: ttk.Combobox(allg, textvariable=modell, values=MODELLE, state="readonly", width=30))
     woerter = tk.StringVar(value=cfg["woerter"])
-    ttk.Entry(f, textvariable=woerter, width=41).grid(row=zeile, column=1, sticky="w")
-    zeile += 1
+    feld("Eigene Begriffe", lambda: ttk.Entry(allg, textvariable=woerter, width=41))
 
-    welle = tk.BooleanVar(value=cfg["cursor_symbol"])
-    vorschau = tk.BooleanVar(value=cfg["vorschau"])
-    befehle = tk.BooleanVar(value=cfg["sprachbefehle"])
-    offen = tk.BooleanVar(value=cfg["mikro_offen_halten"])
-    toene = tk.BooleanVar(value=cfg["toene"])
-    leer = tk.BooleanVar(value=cfg["leerzeichen_anhaengen"])
-    auto = tk.BooleanVar(value=autostart_an())
-    for text, var in (("Sprachwelle neben dem Mauszeiger anzeigen", welle),
-                      ("Erkannten Text schon beim Sprechen anzeigen", vorschau),
-                      ("Sprachbefehle: Enter, Löschen, Kopieren, Einfügen ...", befehle),
-                      ("Mikrofon offen halten (startet ohne Verzögerung)", offen),
-                      ("Signalton bei Start und Stopp", toene),
-                      ("Leerzeichen nach dem Text anhängen", leer),
-                      ("Mit Windows starten", auto)):
-        ttk.Checkbutton(f, text=text, variable=var).grid(row=zeile, column=1, sticky="w", pady=2)
-        zeile += 1
+    schalter = {
+        "cursor_symbol": "Sprachwelle neben dem Mauszeiger anzeigen",
+        "vorschau": "Erkannten Text schon beim Sprechen anzeigen",
+        "mikro_offen_halten": "Mikrofon offen halten (startet ohne Verzögerung)",
+        "toene": "Signalton bei Start und Stopp",
+        "leerzeichen_anhaengen": "Leerzeichen nach dem Text anhängen",
+    }
+    schaltervar = {k: tk.BooleanVar(value=cfg[k]) for k in schalter}
+    for k, text in schalter.items():
+        ttk.Checkbutton(allg, text=text, variable=schaltervar[k]).grid(row=zeile[0], column=1, sticky="w", pady=2)
+        zeile[0] += 1
+    auto = tk.BooleanVar(value=plattform.autostart_an())
+    ttk.Checkbutton(allg, text="Beim Anmelden automatisch starten", variable=auto).grid(row=zeile[0], column=1, sticky="w", pady=2)
 
-    ttk.Label(f, textvariable=hinweis, foreground="#666").grid(row=zeile, column=1, sticky="w")
-    zeile += 1
+    # ---------- Reiter: Tasten ----------
+    tast = seite("Tasten")
+    ttk.Label(tast, foreground=grau, justify="left", text=(
+        "„Belegen“ klicken und dann die gewünschte Taste, Tastenkombination oder\n"
+        "Maustaste (Mitte, Seitentasten) drücken. Für Makrotasten der Maus: in der\n"
+        "Maus-Software eine Kombination hinterlegen und hier dieselbe aufnehmen."
+        + ("\nmacOS: Belegte Tasten kommen auch im aktiven Programm an – am besten eine\n"
+           "Taste nehmen, die sonst nichts tut (z. B. rechte Option-Taste, F13–F19)." if MAC else "")
+    )).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
+    belegung = {k: (cfg.get(k) or "") if k.startswith("hotkey") else (cfg["tasten"].get(k) or "") for k, _ in TASTEN}
+    belegungstext = {k: tk.StringVar(value=anzeige(v)) for k, v in belegung.items()}
+    waechter = []  # wird erst beim ersten Aufnehmen angelegt
 
+    def belegung_setzen(k, wert):
+        belegung[k] = wert
+        belegungstext[k].set(anzeige(wert))
+
+    def aufnahme_ende():
+        PAUSE.unlink(missing_ok=True)
+        for kn in belegknoepfe.values():
+            kn.config(state="normal")
+
+    def belegen(k):
+        if not waechter:
+            try:
+                waechter.append(plattform.Tasten())
+            except Exception as e:
+                hinweis.set(f"Tasten lassen sich nicht aufnehmen: {e}")
+                return
+        PAUSE.write_text("")  # das laufende Diktat gibt seine Tasten solange frei
+        for kn in belegknoepfe.values():
+            kn.config(state="disabled")
+        w.focus_set()
+        belegungstext[k].set("Jetzt drücken ...")
+        hinweis.set("Warte auf Taste oder Maustaste ...")
+
+        def fertig(kombi):
+            def uebernehmen():
+                aufnahme_ende()
+                belegung_setzen(k, kombi)
+                hinweis.set(f"Aufgenommen: {anzeige(kombi)} – mit „Speichern“ übernehmen.")
+            meldungen.put(uebernehmen)
+        waechter[0].aufnehmen(fertig)
+
+    belegknoepfe = {}
+    for i, (k, text) in enumerate(TASTEN, start=1):
+        ttk.Label(tast, text=text).grid(row=i, column=0, sticky="w", pady=4, padx=(0, 12))
+        ttk.Label(tast, textvariable=belegungstext[k], width=26, relief="sunken", padding=(6, 2)).grid(row=i, column=1, sticky="w")
+        belegknoepfe[k] = ttk.Button(tast, text="Belegen", width=9, command=lambda k=k: belegen(k))
+        belegknoepfe[k].grid(row=i, column=2, padx=(6, 2))
+        ttk.Button(tast, text="Leeren", width=7, command=lambda k=k: belegung_setzen(k, "")).grid(row=i, column=3)
+
+    # ---------- Reiter: Sprachbefehle ----------
+    bef = seite("Sprachbefehle")
+    befehle_an = tk.BooleanVar(value=cfg["sprachbefehle"])
+    ttk.Checkbutton(bef, text="Sprachbefehle verwenden", variable=befehle_an).grid(row=0, column=0, columnspan=2, sticky="w")
+    ttk.Label(bef, foreground=grau, justify="left", text=(
+        "Ein Befehl wird ausgeführt, wenn eine Aufnahme nur aus ihm besteht.\n"
+        "Mehrere Formulierungen mit Komma trennen.")).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 8))
+    befehlvar = {}
+    for i, (k, text) in enumerate(BEFEHLE, start=2):
+        ttk.Label(bef, text=text).grid(row=i, column=0, sticky="w", pady=4, padx=(0, 12))
+        befehlvar[k] = tk.StringVar(value=", ".join(cfg["befehle"].get(k, [])))
+        ttk.Entry(bef, textvariable=befehlvar[k], width=48).grid(row=i, column=1, sticky="w")
+
+    def befehle_zuruecksetzen():
+        for k, var in befehlvar.items():
+            var.set(", ".join(STANDARD["befehle"][k]))
+
+    ttk.Button(bef, text="Standard wiederherstellen", command=befehle_zuruecksetzen).grid(
+        row=len(BEFEHLE) + 2, column=1, sticky="e", pady=(8, 0))
+
+    # ---------- Reiter: Verlauf ----------
+    verl = seite("Verlauf")
+    verlauf_an = tk.BooleanVar(value=cfg["verlauf"])
+    ttk.Checkbutton(verl, text="Die letzten Diktate merken (nur auf diesem Rechner)", variable=verlauf_an).grid(
+        row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+    liste = tk.Listbox(verl, width=62, height=11, activestyle="none")
+    liste.grid(row=1, column=0, columnspan=3, sticky="nsew")
+    eintraege = []
+    verlauf_stand = [None]
+
+    def verlauf_laden():
+        try:
+            stand = VERLAUF_DATEI.stat().st_mtime
+        except OSError:
+            stand = 0
+        if stand == verlauf_stand[0]:
+            return
+        verlauf_stand[0] = stand
+        eintraege[:] = lade_verlauf() if stand else []
+        liste.delete(0, "end")
+        for e in eintraege:
+            liste.insert("end", f'{e.get("zeit", "")}   {e.get("text", "")}')
+
+    def verlauf_kopieren(*_):
+        wahl = liste.curselection()
+        if wahl:
+            w.clipboard_clear()
+            w.clipboard_append(eintraege[wahl[0]]["text"])
+            hinweis.set("In die Zwischenablage kopiert.")
+
+    def verlauf_leeren():
+        VERLAUF_DATEI.unlink(missing_ok=True)
+        verlauf_laden()
+
+    liste.bind("<Double-Button-1>", verlauf_kopieren)
+    ttk.Label(verl, text="Doppelklick kopiert den Eintrag.", foreground=grau).grid(row=2, column=0, sticky="w", pady=(6, 0))
+    ttk.Button(verl, text="Kopieren", command=verlauf_kopieren).grid(row=2, column=1, sticky="e", pady=(6, 0), padx=6)
+    ttk.Button(verl, text="Verlauf leeren", command=verlauf_leeren).grid(row=2, column=2, sticky="e", pady=(6, 0))
+    verl.columnconfigure(0, weight=1)
+
+    # ---------- Fuss ----------
     def speichern():
+        belegt = [v for v in belegung.values() if v]
+        doppelt = {anzeige(v) for v in belegt if belegt.count(v) > 1}
+        if doppelt:
+            hinweis.set("Doppelt belegt: " + ", ".join(sorted(doppelt)))
+            reiter.select(tast)
+            return
+        if not (belegung["hotkey"] or belegung["hotkey2"]):
+            hinweis.set("Es ist keine Taste zum Diktieren belegt.")
+            reiter.select(tast)
+            return
         neu = lade_config()
         neu.update({
-            "hotkey": taste.get().strip().lower() or "ctrl+alt+f9",
+            "hotkey": belegung["hotkey"],
+            "hotkey2": belegung["hotkey2"],
+            "tasten": {k: v for k, v in belegung.items() if not k.startswith("hotkey")},
             "modus": modus.get(),
             "sprache": SPRACHEN[sprache.get()],
             "mikrofon": None if mik.get() == STANDARD_MIK else mik.get(),
             "modell": modell.get(),
             "woerter": woerter.get().strip(),
-            "mikro_offen_halten": offen.get(),
-            "toene": toene.get(),
-            "cursor_symbol": welle.get(),
-            "vorschau": vorschau.get(),
-            "sprachbefehle": befehle.get(),
-            "leerzeichen_anhaengen": leer.get(),
+            "sprachbefehle": befehle_an.get(),
+            "befehle": {k: [t.strip().lower() for t in var.get().split(",") if t.strip()] for k, var in befehlvar.items()},
+            "verlauf": verlauf_an.get(),
             "aktiv": aktiv.get(),
         })
-        schreibe(neu)
-        autostart_setzen(auto.get())
+        neu.update({k: var.get() for k, var in schaltervar.items()})
+        schreibe_config(neu)
+        try:
+            plattform.autostart_setzen(auto.get())
+        except Exception as e:
+            hinweis.set(f"Gespeichert, aber Autostart ließ sich nicht ändern: {e}")
+            return
         hinweis.set("Gespeichert.")
 
-    bf = ttk.Frame(f)
-    bf.grid(row=zeile, column=0, columnspan=2, sticky="e", pady=(14, 0))
-    ttk.Button(bf, text="Schließen", command=w.destroy).grid(row=0, column=0, padx=6)
-    ttk.Button(bf, text="Speichern", command=speichern).grid(row=0, column=1)
+    fuss = ttk.Frame(f)
+    fuss.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+    ttk.Label(fuss, textvariable=hinweis, foreground=grau, wraplength=330, justify="left").grid(row=0, column=0, sticky="w")
+    fuss.columnconfigure(0, weight=1)
+    ttk.Button(fuss, text="Schließen", command=lambda: schliessen()).grid(row=0, column=1, padx=6)
+    ttk.Button(fuss, text="Speichern", command=speichern).grid(row=0, column=2)
+
+    def schliessen():
+        PAUSE.unlink(missing_ok=True)
+        w.destroy()
+
+    w.protocol("WM_DELETE_WINDOW", schliessen)
+
+    # ---------- laufende Aktualisierung ----------
+    def status_aktualisieren():
+        laeuft = plattform.diktat_laeuft()
+        try:
+            an = lade_config()["aktiv"]
+        except Exception:
+            an = True
+        if aktiv.get() != an:  # z. B. ueber das Symbol im Infobereich oder eine Taste umgeschaltet
+            aktiv.set(an)
+        lage = {}
+        if laeuft:
+            try:
+                lage = json.loads(STATUS_DATEI.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        if not laeuft:
+            farbe, text = "#888888", "Diktat läuft nicht"
+        elif lage.get("zustand") == "laden":
+            farbe, text = "#888888", "Modell wird geladen ..."
+        elif not an:
+            farbe, text = "#d09a20", "Diktat läuft, ist aber ausgeschaltet"
+        elif lage.get("zustand") == "aufnahme":
+            farbe, text = "#dc3232", "Aufnahme läuft"
+        else:
+            farbe, text = "#3caa5a", "Diktat läuft"
+        punkt.itemconfig(kreis, fill=farbe)
+        statustext.set(text)
+        geraettext.set(f'Erkennung: {lage["geraet"]}' if laeuft and lage.get("geraet") else "")
+        startknopf.config(text="Diktat beenden" if laeuft else "Diktat starten")
+        verlauf_laden()
+        w.after(1000, status_aktualisieren)
+
+    def meldungen_abholen():
+        while True:
+            try:
+                meldungen.get_nowait()()
+            except queue.Empty:
+                break
+        w.after(100, meldungen_abholen)
 
     status_aktualisieren()
+    meldungen_abholen()
     w.mainloop()
 
 

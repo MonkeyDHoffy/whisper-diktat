@@ -1,11 +1,10 @@
 faster-whisper
 sounddevice
 numpy
-keyboard
+pynput
 pyperclip
 pystray
 pillow
-# CUDA-Bibliotheken fuer Nvidia-Grafikkarten
-nvidia-cublas-cu12
-nvidia-cudnn-cu12>=9,<10
-pywin32
+pywin32; sys_platform == "win32"
+# Macs mit Apple-Chip: Erkennung ueber MLX (deutlich schneller als die CPU)
+mlx-whisper; sys_platform == "darwin" and platform_machine == "arm64"

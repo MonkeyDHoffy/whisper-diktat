@@ -1,6 +1,9 @@
 venv/
 __pycache__/
 config.json
+status.json
+verlauf.json
 diktat.log
+diktat.lock
 *.flag
 verknuepfung.ok

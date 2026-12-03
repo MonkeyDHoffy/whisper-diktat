@@ -1,33 +1,49 @@
 ﻿"""Whisper-Diktat: Taste halten, sprechen, loslassen -> Text landet am Cursor.
 
-Laeuft komplett lokal (faster-whisper auf der Grafikkarte).
+Laeuft komplett lokal: unter Windows mit faster-whisper (Nvidia-Grafikkarte oder CPU),
+auf Macs mit Apple-Chip mit mlx-whisper, sonst faster-whisper auf der CPU.
 Einstellungen: config.json im selben Ordner. Protokoll: diktat.log.
 """
-import ctypes
+import collections
 import json
 import logging
 import os
+import platform
 import queue
+import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
 
-ORDNER = Path(__file__).resolve().parent
+import plattform
+from plattform import MAC, ORDNER
+
 CONFIG_DATEI = ORDNER / "config.json"
 LOG_DATEI = ORDNER / "diktat.log"
+STATUS_DATEI = ORDNER / "status.json"
+VERLAUF_DATEI = ORDNER / "verlauf.json"
+VERLAUF_LAENGE = 30
 
 STANDARD = {
-    "hotkey": "ctrl+alt+f9",           # Taste, die die Maus sendet
+    # Diktiertaste: Tastenkombination oder Maustaste, z. B. "ctrl+alt+f9", "f8", "maus_x2", "alt_r"
+    "hotkey": "alt_r" if MAC else "ctrl+alt+f9",
+    "hotkey2": "",              # zweite Diktiertaste (optional)
+    "tasten": {                 # weitere frei belegbare Tasten, leer = nicht belegt
+        "an_aus": "",           # Diktat ein-/ausschalten
+        "abbrechen": "",        # laufende Aufnahme verwerfen
+        "loeschen": "",         # letztes Diktat wieder entfernen
+        "nochmal": "",          # letztes Diktat noch einmal einfuegen
+        "fenster": "",          # Bedienfenster oeffnen
+    },
     "modus": "halten",          # "halten" = Push-to-talk, "umschalten" = 1x druecken Start, 1x Stopp
     "sprache": "de",            # "de", "en", ... oder null fuer automatische Erkennung
     "modell": "large-v3-turbo",
-    "mikrofon": None,           # null = Windows-Standardgeraet, sonst Teil des Geraetenamens
+    "mikrofon": None,           # null = Standardgeraet, sonst Teil des Geraetenamens
     "mikro_offen_halten": True, # True = sofort startklar (Mikro dauerhaft geoeffnet), False = erst beim Druecken oeffnen
     "toene": True,              # Piepton bei Start/Stopp
     "cursor_symbol": True,      # kleine Sprachwelle neben dem Mauszeiger
     "aktiv": True,              # Diktat eingeschaltet
-    "vorschau": True,          # erkannten Text schon beim Sprechen am Cursor zeigen
+    "vorschau": True,           # erkannten Text schon beim Sprechen am Cursor zeigen
     "sprachbefehle": True,      # Aufnahme, die NUR aus einem Befehl besteht, fuehrt ihn aus
     "befehle": {
         "enter": ["enter", "enter drücken", "absenden", "abschicken"],
@@ -39,28 +55,46 @@ STANDARD = {
         "alles_markieren": ["alles markieren", "alles auswählen"],
     },
     "leerzeichen_anhaengen": True,
+    "verlauf": True,            # die letzten Diktate lokal merken (verlauf.json)
     "woerter": "",              # Eigennamen/Fachbegriffe, die Whisper kennen soll
 }
 
 RATE = 16000
+MLX_MODELLE = {"large-v3-turbo": "mlx-community/whisper-large-v3-turbo",
+               "large-v3": "mlx-community/whisper-large-v3-mlx",
+               "medium": "mlx-community/whisper-medium-mlx",
+               "small": "mlx-community/whisper-small-mlx"}
 
 
 def lade_config():
-    cfg = dict(STANDARD)
+    cfg = json.loads(json.dumps(STANDARD))
     if CONFIG_DATEI.exists():
         try:
             cfg.update(json.loads(CONFIG_DATEI.read_text(encoding="utf-8-sig")))
-            # neu hinzugekommene Sprachbefehle auch bei aelterer config.json bereitstellen
+            # neu hinzugekommene Befehle und Tasten auch bei aelterer config.json bereitstellen
             cfg["befehle"] = {**STANDARD["befehle"], **(cfg.get("befehle") or {})}
+            cfg["tasten"] = {**STANDARD["tasten"], **(cfg.get("tasten") or {})}
         except Exception as e:  # kaputte Datei -> Standardwerte
             logging.error("config.json nicht lesbar: %s", e)
     else:
-        CONFIG_DATEI.write_text(json.dumps(STANDARD, indent=2, ensure_ascii=False), encoding="utf-8")
+        schreibe_config(cfg)
     return cfg
+
+
+def schreibe_config(cfg):
+    CONFIG_DATEI.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def lade_verlauf():
+    try:
+        return json.loads(VERLAUF_DATEI.read_text(encoding="utf-8"))
+    except Exception:
+        return []
 
 
 def cuda_pfade_setzen():
     """Die per pip installierten CUDA-DLLs fuer ctranslate2 auffindbar machen."""
+    from pathlib import Path
     for sp in sys.path:
         nv = Path(sp) / "nvidia"
         if nv.is_dir():
@@ -68,46 +102,91 @@ def cuda_pfade_setzen():
                 os.environ["PATH"] = str(b) + os.pathsep + os.environ.get("PATH", "")
                 try:
                     os.add_dll_directory(str(b))
-                except OSError:
+                except (OSError, AttributeError):
                     pass
 
 
-def lade_modell(cfg):
-    cuda_pfade_setzen()
-    from faster_whisper import WhisperModel
-    def bauen(**kw):
-        try:
-            # Modell liegt schon auf der Platte: ganz ohne Internetanfrage laden
-            return WhisperModel(cfg["modell"], local_files_only=True, **kw)
-        except Exception:
-            # erster Start mit diesem Modell: einmalig herunterladen
-            return WhisperModel(cfg["modell"], **kw)
+class Erkenner:
+    """Kapselt das Whisper-Modell. geraet sagt, worauf gerechnet wird."""
 
-    try:
-        m = bauen(device="cuda", compute_type="float16")
-        logging.info("Modell %s auf der Grafikkarte geladen", cfg["modell"])
-        return m
-    except Exception as e:
-        logging.warning("Grafikkarte nicht nutzbar (%s), nehme CPU", e)
-        return bauen(device="cpu", compute_type="int8")
+    def __init__(self, cfg):
+        self.mlx = None
+        self.fw = None
+        if MAC and platform.machine() == "arm64":
+            try:
+                self._mlx_laden(cfg)
+                return
+            except Exception as e:
+                logging.warning("mlx-whisper nicht nutzbar (%s), nehme faster-whisper", e)
+                self.mlx = None
+        self._fw_laden(cfg)
 
+    def _mlx_laden(self, cfg):
+        from concurrent.futures import ThreadPoolExecutor
+        self.repo = MLX_MODELLE.get(cfg["modell"], cfg["modell"])
+        # MLX rechnet immer im selben Thread: Vorschau und Enderkennung kommen sich so nicht in die Quere
+        self.reihe = ThreadPoolExecutor(max_workers=1)
 
-def transkribiere(modell, audio, cfg, schnell=False):
-    segmente, _ = modell.transcribe(
-        audio,
-        language=cfg["sprache"] or None,
-        beam_size=1 if schnell else 5,
-        vad_filter=True,
-        condition_on_previous_text=False,
-        initial_prompt=cfg["woerter"] or None,
-    )
-    return " ".join(s.text.strip() for s in segmente).strip()
+        def laden():
+            import mlx_whisper
+            import numpy as np
+            mlx_whisper.transcribe(np.zeros(RATE, "float32"), path_or_hf_repo=self.repo, language="de")
+            return mlx_whisper
+        self.mlx = self.reihe.submit(laden).result()
+        self.geraet = "Apple-Chip (MLX)"
+        logging.info("Modell %s mit MLX geladen", self.repo)
+
+    def _fw_laden(self, cfg):
+        cuda_pfade_setzen()
+        from faster_whisper import WhisperModel
+
+        def bauen(**kw):
+            try:
+                # Modell liegt schon auf der Platte: ganz ohne Internetanfrage laden
+                return WhisperModel(cfg["modell"], local_files_only=True, **kw)
+            except Exception:
+                # erster Start mit diesem Modell: einmalig herunterladen
+                return WhisperModel(cfg["modell"], **kw)
+
+        if not MAC:
+            try:
+                self.fw = bauen(device="cuda", compute_type="float16")
+                self.geraet = "Grafikkarte"
+                logging.info("Modell %s auf der Grafikkarte geladen", cfg["modell"])
+                return
+            except Exception as e:
+                logging.warning("Grafikkarte nicht nutzbar (%s), nehme CPU", e)
+        self.fw = bauen(device="cpu", compute_type="int8")
+        self.geraet = "Prozessor (langsamer)"
+        logging.info("Modell %s auf der CPU geladen", cfg["modell"])
+
+    def transkribiere(self, audio, cfg, schnell=False):
+        if self.mlx is not None:
+            def rechnen():
+                # ohne Sprachpausen-Filter erfindet Whisper bei Stille Text
+                if float((audio * audio).mean() ** 0.5) < 0.003:
+                    return ""
+                ergebnis = self.mlx.transcribe(
+                    audio, path_or_hf_repo=self.repo, language=cfg["sprache"] or None,
+                    initial_prompt=cfg["woerter"] or None, condition_on_previous_text=False)
+                return ergebnis["text"].strip()
+            return self.reihe.submit(rechnen).result()
+        segmente, _ = self.fw.transcribe(
+            audio,
+            language=cfg["sprache"] or None,
+            beam_size=1 if schnell else 5,
+            vad_filter=True,
+            condition_on_previous_text=False,
+            initial_prompt=cfg["woerter"] or None,
+        )
+        return " ".join(s.text.strip() for s in segmente).strip()
 
 
 class Diktat:
     def __init__(self, cfg):
         self.cfg = cfg
         self.modell = None
+        self.tasten = None
         self.aufnahme = False
         self.stream = None
         self.bloecke = []
@@ -116,10 +195,10 @@ class Diktat:
         self.pegel = 0.0
         self.zustand = "laden"
         self.vorschau = ""
-        self.letzter_text = ""
+        self.letzter_text = ""     # zuletzt eingefuegt und noch nicht geloescht
+        self.letztes_diktat = ""   # zuletzt erkannt (fuer "noch einmal einfuegen")
         # Zeitpunkte der letzten Tastendruecke/Mausklicks, um zu erkennen,
         # ob seit dem letzten Diktat etwas markiert oder getippt wurde
-        import collections
         self.eingaben = collections.deque(maxlen=200)
         self.start_zeit = 0.0
         self.einfuege_zeit = 0.0
@@ -137,6 +216,11 @@ class Diktat:
         texte = {"laden": "Whisper-Diktat: lade Modell ...", "bereit": "Whisper-Diktat: bereit",
                  "aus": "Whisper-Diktat: ausgeschaltet",
                  "aufnahme": "Whisper-Diktat: Aufnahme", "arbeit": "Whisper-Diktat: schreibe ..."}
+        try:
+            STATUS_DATEI.write_text(json.dumps(
+                {"zustand": name, "geraet": getattr(self.modell, "geraet", "")}), encoding="utf-8")
+        except OSError:
+            pass
         if self.icon:
             from PIL import Image, ImageDraw
             img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
@@ -144,80 +228,31 @@ class Diktat:
             self.icon.icon = img
             self.icon.title = texte[name]
 
-    def cursor_symbol(self):
-        """Kleine Sprachwelle, die waehrend Aufnahme/Erkennung dem Mauszeiger folgt."""
-        import math
-        import tkinter as tk
-        try:
-            root = tk.Tk()
-            root.overrideredirect(True)
-            root.attributes("-topmost", True)
-            durchsichtig = "#010203"
-            root.config(bg=durchsichtig)
-            root.attributes("-transparentcolor", durchsichtig)
-            breite, hoehe, anzahl = 48, 26, 8
-            c = tk.Canvas(root, width=breite, height=hoehe, bg=durchsichtig, highlightthickness=0)
-            c.pack()
-            root.withdraw()
-            root.update_idletasks()
-            # Fenster nimmt weder Fokus noch Klicks an und taucht nicht in der Taskleiste auf
-            u = ctypes.windll.user32
-            hwnd = u.GetParent(root.winfo_id())
-            u.SetWindowLongW(hwnd, -20, u.GetWindowLongW(hwnd, -20) | 0x08000000 | 0x20 | 0x80 | 0x80000)
-            from tkinter import font as tkfont
-            schrift = tkfont.Font(root=root, family="Segoe UI", size=9)
-            werte = [0.0] * anzahl
-            sichtbar = [False]
-
-            def tick():
-                z = self.zustand
-                if self.cfg["cursor_symbol"] and z in ("aufnahme", "arbeit"):
-                    root.geometry("+%d+%d" % (root.winfo_pointerx() + 16, root.winfo_pointery() + 18))
-                    if not sichtbar[0]:
-                        root.deiconify()
-                        root.attributes("-topmost", True)
-                        sichtbar[0] = True
-                    if z == "aufnahme":
-                        werte.pop(0)
-                        werte.append(min(1.0, self.pegel * 14))
-                        farbe = "#ff5050"
-                    else:
-                        t = time.time()
-                        werte[:] = [0.35 + 0.3 * math.sin(t * 8 + i * 0.9) for i in range(anzahl)]
-                        farbe = "#f0b428"
-                    # Live-Vorschau: das Ende des bisher erkannten Satzes rechts neben der Welle
-                    satz = self.vorschau if self.cfg["vorschau"] else ""
-                    if len(satz) > 70:
-                        satz = "…" + satz[-70:]
-                    gesamt = breite + (schrift.measure(satz) + 12 if satz else 0)
-                    c.config(width=gesamt)
-                    c.delete("all")
-                    r = hoehe // 2
-                    c.create_oval(0, 0, hoehe, hoehe, fill="#1c1c1c", outline="")
-                    c.create_oval(gesamt - hoehe, 0, gesamt, hoehe, fill="#1c1c1c", outline="")
-                    c.create_rectangle(r, 0, gesamt - r, hoehe + 1, fill="#1c1c1c", outline="")
-                    if satz:
-                        c.create_text(breite - 2, hoehe / 2, text=satz, anchor="w", fill="#f2f2f2", font=schrift)
-                    for i, v in enumerate(werte):
-                        h = 3 + v * (hoehe - 11)
-                        x = 8.5 + i * 4.5
-                        c.create_line(x, hoehe / 2 - h / 2, x, hoehe / 2 + h / 2,
-                                      fill=farbe, width=3, capstyle="round")
-                elif sichtbar[0]:
-                    root.withdraw()
-                    sichtbar[0] = False
-                    werte[:] = [0.0] * anzahl
-                root.after(33, tick)
-
-            tick()
-            root.mainloop()
-        except Exception:
-            logging.exception("Cursor-Symbol nicht verfuegbar")
+    def overlay_schleife(self):
+        """Versorgt die Sprachwelle am Mauszeiger (eigener Prozess, siehe overlay.py) mit dem Zustand."""
+        prozess = None
+        zuletzt = None
+        while True:
+            time.sleep(0.033)
+            an = self.cfg["cursor_symbol"] and self.zustand in ("aufnahme", "arbeit")
+            lage = {"z": self.zustand if an else "", "p": round(self.pegel, 4) if an else 0,
+                    "t": self.vorschau if an and self.cfg["vorschau"] else ""}
+            if lage == zuletzt:
+                continue
+            try:
+                if prozess is None or prozess.poll() is not None:
+                    prozess = plattform.starten("overlay.py", stdin=subprocess.PIPE)
+                prozess.stdin.write((json.dumps(lage) + "\n").encode("utf-8"))
+                prozess.stdin.flush()
+                zuletzt = lage
+            except Exception:
+                logging.exception("Cursor-Symbol nicht verfuegbar")
+                prozess = None
+                time.sleep(5)
 
     def ton(self, hz):
         if self.cfg["toene"]:
-            import winsound
-            threading.Thread(target=winsound.Beep, args=(hz, 90), daemon=True).start()
+            plattform.ton(hz)
 
     # ---------- Aufnahme ----------
     def mikrofon(self):
@@ -271,17 +306,23 @@ class Diktat:
         self.ton(880)
         logging.info("Aufnahme gestartet")
 
-    def stopp(self):
+    def aufnahme_beenden(self):
+        """Beendet die Aufnahme und gibt den Ton zurueck (None, wenn keine lief)."""
         import numpy as np
         with self.sperre:
             if not self.aufnahme:
-                return
+                return None
             self.aufnahme = False
             if not self.cfg["mikro_offen_halten"]:
                 self.stream.stop()
                 self.stream.close()
                 self.stream = None
-            audio = np.concatenate(self.bloecke)[:, 0] if self.bloecke else np.zeros(0, "float32")
+            return np.concatenate(self.bloecke)[:, 0] if self.bloecke else np.zeros(0, "float32")
+
+    def stopp(self):
+        audio = self.aufnahme_beenden()
+        if audio is None:
+            return
         self.ton(660)
         logging.info("Aufnahme gestoppt (%.1f s)", len(audio) / RATE)
         if len(audio) < RATE * 0.3:
@@ -290,24 +331,30 @@ class Diktat:
         self.status("arbeit")
         self.auftraege.put(audio)
 
+    def abbrechen(self):
+        if self.aufnahme_beenden() is not None:
+            self.ton(300)
+            self.status("bereit")
+            logging.info("Aufnahme verworfen")
+
     # ---------- Verarbeitung ----------
     def arbeiter(self):
-        self.modell = lade_modell(self.cfg)
-        if self.cfg["mikro_offen_halten"]:
+        self.modell = Erkenner(self.cfg)
+        if self.cfg["mikro_offen_halten"] and self.aktiv:
             self.stream_oeffnen()
         self.status("bereit")
         self.ton(1000)
         while True:
             audio = self.auftraege.get()
             if isinstance(audio, str):  # "modell": anderes Modell in den Einstellungen gewaehlt
-                self.status("laden")
                 self.modell = None
-                self.modell = lade_modell(self.cfg)
+                self.status("laden")
+                self.modell = Erkenner(self.cfg)
                 self.status("bereit")
                 continue
             try:
                 t = time.time()
-                text = transkribiere(self.modell, audio, self.cfg)
+                text = self.modell.transkribiere(audio, self.cfg)
                 logging.info("Erkannt in %.2f s: %d Zeichen", time.time() - t, len(text))
                 if text and not self.befehl_ausfuehren(text):
                     self.einfuegen(text)
@@ -319,50 +366,31 @@ class Diktat:
     def befehl_ausfuehren(self, text):
         """True, wenn die Aufnahme nur aus einem Sprachbefehl bestand und ausgefuehrt wurde."""
         import re
-        import keyboard
         if not self.cfg["sprachbefehle"]:
             return False
         gesagt = re.sub(r"[^a-zäöüß ]", "", text.lower()).strip()
         befehl = next((name for name, worte in self.cfg["befehle"].items() if gesagt in worte), None)
         if befehl is None:
             return False
-        if befehl == "enter":
-            keyboard.send("enter")
-        elif befehl == "neue_zeile":
-            keyboard.send("shift+enter")
-        elif befehl == "kopieren":
-            keyboard.send("ctrl+c")
-        elif befehl == "einfuegen":
-            keyboard.send("ctrl+v")
-        elif befehl == "ausschneiden":
-            keyboard.send("ctrl+x")
-        elif befehl == "alles_markieren":
-            keyboard.send("ctrl+a")
+        self.tasten.zusatztasten_frei()
+        einfach = {"enter": "enter", "neue_zeile": "shift+enter", "kopieren": "mod+c",
+                   "einfuegen": "mod+v", "ausschneiden": "mod+x", "alles_markieren": "mod+a"}
+        if befehl in einfach:
+            self.tasten.senden(einfach[befehl])
         elif befehl == "loeschen":
             # Wurde seit dem letzten Diktat geklickt oder getippt (z. B. Text markiert)?
             # Die Zusatztasten des Hotkeys kommen kurz vor dem Start und zaehlen nicht mit.
-            beruehrt = any(self.einfuege_zeit < t < self.start_zeit - 0.25 for t in self.eingaben)
+            beruehrt = any(self.einfuege_zeit < t < self.start_zeit - 0.25 for t in list(self.eingaben))
             if self.letzter_text and not beruehrt:
-                for _ in range(len(self.letzter_text)):
-                    keyboard.send("backspace")
+                self.tasten.senden("backspace", len(self.letzter_text))
                 befehl = "loeschen (letztes Diktat)"
             else:
-                keyboard.send("delete")  # entfernt die Markierung
+                self.tasten.senden("delete")  # entfernt die Markierung
                 befehl = "loeschen (Markierung)"
             self.letzter_text = ""
         logging.info("Sprachbefehl: %s", befehl)
         self.ton(1200)
         return True
-
-    def maus_beobachten(self):
-        """Merkt sich Klicks der linken Maustaste (damit laesst sich Text markieren)."""
-        unten = False
-        while True:
-            time.sleep(0.02)
-            jetzt = bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
-            if jetzt and not unten:
-                self.eingaben.append(time.time())
-            unten = jetzt
 
     def vorschau_schleife(self):
         """Erkennt waehrend der Aufnahme laufend den bisherigen Ton fuer die Anzeige am Cursor."""
@@ -376,18 +404,27 @@ class Diktat:
                 continue
             audio = np.concatenate(bloecke)[:, 0][-RATE * 25:]  # hoechstens die letzten 25 s
             try:
-                text = transkribiere(self.modell, audio, self.cfg, schnell=True)
+                text = self.modell.transkribiere(audio, self.cfg, schnell=True)
             except Exception:
                 logging.exception("Fehler bei der Vorschau")
                 continue
             if self.aufnahme:
                 self.vorschau = text
 
-    def einfuegen(self, text):
-        import keyboard
+    def einfuegen(self, text, merken=True):
         import pyperclip
-        if self.cfg["leerzeichen_anhaengen"]:
-            text += " "
+        if merken:
+            if self.cfg["leerzeichen_anhaengen"]:
+                text += " "
+            self.letztes_diktat = text
+            if self.cfg["verlauf"]:
+                eintraege = lade_verlauf()
+                eintraege.insert(0, {"zeit": time.strftime("%d.%m. %H:%M"), "text": text.strip()})
+                try:
+                    VERLAUF_DATEI.write_text(json.dumps(eintraege[:VERLAUF_LAENGE], indent=1, ensure_ascii=False),
+                                             encoding="utf-8")
+                except OSError:
+                    pass
         self.letzter_text = text
         try:
             alt = pyperclip.paste()
@@ -395,13 +432,30 @@ class Diktat:
             alt = None
         pyperclip.copy(text)
         time.sleep(0.05)
-        keyboard.send("ctrl+v")
+        self.tasten.zusatztasten_frei()
+        self.tasten.senden("mod+v")
         time.sleep(0.4)
         if alt is not None:
             pyperclip.copy(alt)
         self.einfuege_zeit = time.time()
 
-    # ---------- Hotkey ----------
+    # ---------- Tastenaktionen ----------
+    def letztes_loeschen(self):
+        if self.letzter_text:
+            self.tasten.zusatztasten_frei()
+            self.tasten.senden("backspace", len(self.letzter_text))
+            self.letzter_text = ""
+            self.ton(1200)
+
+    def nochmal_einfuegen(self):
+        if self.letztes_diktat:
+            self.einfuegen(self.letztes_diktat, merken=False)
+
+    def letztes_kopieren(self):
+        import pyperclip
+        if self.letztes_diktat:
+            pyperclip.copy(self.letztes_diktat.strip())
+
     def stream_schliessen(self):
         with self.sperre:
             if self.stream is not None and not self.aufnahme:
@@ -413,7 +467,8 @@ class Diktat:
     def aktiv_umschalten(self):
         self.aktiv_setzen(not self.aktiv)
         self.cfg["aktiv"] = self.aktiv
-        CONFIG_DATEI.write_text(json.dumps(self.cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        schreibe_config(self.cfg)
+        self.ton(1000 if self.aktiv else 400)
 
     def aktiv_setzen(self, wert):
         self.aktiv = wert
@@ -428,29 +483,28 @@ class Diktat:
         logging.info("Diktat %s", "eingeschaltet" if self.aktiv else "ausgeschaltet")
 
     def einstellungen_oeffnen(self):
-        import subprocess
-        subprocess.Popen([sys.executable, str(ORDNER / "einstellungen.py")], cwd=str(ORDNER))
+        plattform.starten("einstellungen.py")
 
     def config_beobachten(self):
-        """Uebernimmt Aenderungen aus dem Einstellungsfenster ohne Neustart."""
-        import keyboard
+        """Uebernimmt Aenderungen aus dem Bedienfenster ohne Neustart."""
         stand = CONFIG_DATEI.stat().st_mtime
         pause = ORDNER / "pause.flag"
         beenden = ORDNER / "beenden.flag"
         beenden.unlink(missing_ok=True)
+        pause.unlink(missing_ok=True)
         while True:
-            time.sleep(1)
-            if beenden.exists():  # "Diktat beenden" im Einstellungsfenster
+            time.sleep(0.3)
+            if beenden.exists():  # "Diktat beenden" im Bedienfenster
                 beenden.unlink(missing_ok=True)
-                logging.info("Beendet ueber das Einstellungsfenster")
+                logging.info("Beendet ueber das Bedienfenster")
                 self.icon.stop()
                 return
             if pause.exists():
-                # Einstellungsfenster sendet gleich F13 an die Maus-Software: Taste solange freigeben
-                keyboard.unhook_all()
+                # im Bedienfenster wird gerade eine Taste aufgenommen: solange nichts abfangen
+                self.tasten.belegen([])
                 ende = time.time() + 30
                 while pause.exists() and time.time() < ende:
-                    time.sleep(0.5)
+                    time.sleep(0.1)
                 pause.unlink(missing_ok=True)
                 self.hotkey_einrichten()
             try:
@@ -461,10 +515,6 @@ class Diktat:
                 continue
             stand = neu
             alt, self.cfg = self.cfg, lade_config()
-            try:
-                keyboard.unhook_all()
-            except Exception:
-                pass
             self.hotkey_einrichten()
             self.stream_schliessen()
             if bool(self.cfg["aktiv"]) != self.aktiv:
@@ -476,37 +526,26 @@ class Diktat:
             logging.info("Einstellungen neu geladen")
 
     def hotkey_einrichten(self):
-        import keyboard
-        taste = self.cfg["hotkey"]
         halten = self.cfg["modus"] == "halten"
-        keyboard.hook(lambda e: self.eingaben.append(time.time()) if e.event_type == "down" else None)
 
-        if halten:
-            # "ctrl+alt+shift+f9" -> Haupttaste f9, Zusatztasten muessen beim Druecken gehalten sein
-            *zusatz, haupt = [t.strip() for t in taste.split("+")]
-            gedrueckt = {"an": False}
+        def umschalten():
+            self.stopp() if self.aufnahme else self.start()
 
-            def ereignis(e):
-                # Rueckgabe True = Taste an andere Programme durchlassen, False = schlucken
-                if e.event_type == "down":
-                    if gedrueckt["an"]:
-                        return False  # Tastenwiederholung
-                    if not all(keyboard.is_pressed(z) for z in zusatz):
-                        return True
-                    gedrueckt["an"] = True
-                    self.start()
-                    return False
-                if gedrueckt["an"]:
-                    gedrueckt["an"] = False
-                    self.stopp()
-                    return False
-                return True
-            keyboard.hook_key(haupt, ereignis, suppress=True)
-        else:
-            def umschalten():
-                self.stopp() if self.aufnahme else self.start()
-            keyboard.add_hotkey(taste, umschalten, suppress=True)
-        logging.info("Hotkey '%s' aktiv (%s)", taste, "halten" if halten else "umschalten")
+        liste = []
+        for taste in (self.cfg["hotkey"], self.cfg.get("hotkey2")):
+            if taste:
+                liste.append((taste, self.start, self.stopp) if halten else (taste, umschalten, None))
+        aktionen = {"an_aus": self.aktiv_umschalten, "abbrechen": self.abbrechen,
+                    "loeschen": self.letztes_loeschen, "nochmal": self.nochmal_einfuegen,
+                    "fenster": self.einstellungen_oeffnen}
+        for name, aktion in aktionen.items():
+            taste = self.cfg["tasten"].get(name)
+            if taste:
+                # beim Loslassen ausfuehren, damit gesendete Tasten nicht mit der Belegung kollidieren
+                liste.append((taste, None, aktion))
+        self.tasten.belegen(liste)
+        logging.info("Tasten aktiv: %s (%s)", ", ".join(t for t, _, _ in liste) or "keine",
+                     "halten" if halten else "umschalten")
 
     # ---------- Start ----------
     def laufen(self):
@@ -515,7 +554,8 @@ class Diktat:
         menue = pystray.Menu(
             pystray.MenuItem("Diktat aktiv", lambda: self.aktiv_umschalten(), checked=lambda _: self.aktiv),
             pystray.MenuItem("Einstellungen ...", lambda: self.einstellungen_oeffnen(), default=True),
-            pystray.MenuItem("Protokoll öffnen", lambda: os.startfile(LOG_DATEI)),
+            pystray.MenuItem("Letztes Diktat kopieren", lambda: self.letztes_kopieren()),
+            pystray.MenuItem("Protokoll öffnen", lambda: plattform.oeffnen(LOG_DATEI)),
             pystray.MenuItem("Beenden", lambda: self.icon.stop()),
         )
         self.icon = pystray.Icon("whisper-diktat", Image.new("RGBA", (64, 64)), "Whisper-Diktat", menue)
@@ -523,14 +563,22 @@ class Diktat:
         def bereit(icon):
             icon.visible = True
             self.status("laden")
-            self.hotkey_einrichten()
+            try:
+                self.tasten = plattform.Tasten()
+                self.tasten.beobachter = lambda: self.eingaben.append(time.time())
+                self.hotkey_einrichten()
+            except Exception:
+                logging.exception("Tasten lassen sich nicht abfangen")
             threading.Thread(target=self.arbeiter, daemon=True).start()
             threading.Thread(target=self.config_beobachten, daemon=True).start()
-            threading.Thread(target=self.cursor_symbol, daemon=True).start()
+            threading.Thread(target=self.overlay_schleife, daemon=True).start()
             threading.Thread(target=self.vorschau_schleife, daemon=True).start()
-            threading.Thread(target=self.maus_beobachten, daemon=True).start()
 
         self.icon.run(setup=bereit)
+        try:
+            STATUS_DATEI.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def main():
@@ -551,22 +599,19 @@ def main():
             quelle = w.getframerate()
         ziel = np.arange(0, len(roh), quelle / RATE)
         audio = np.interp(ziel, np.arange(len(roh)), roh).astype("float32")
-        modell = lade_modell(cfg)
+        modell = Erkenner(cfg)
         t = time.time()
-        print(transkribiere(modell, audio, cfg))
-        print("Dauer: %.2f s" % (time.time() - t))
+        print(modell.transkribiere(audio, cfg))
+        print("Dauer: %.2f s (%s)" % (time.time() - t, modell.geraet))
         return
 
-    # Nur eine Instanz zulassen
-    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "WhisperDiktatEinzelinstanz")
-    if ctypes.windll.kernel32.GetLastError() == 183:
+    instanz = plattform.einzelinstanz()  # nur eine Instanz zulassen
+    if instanz is None:
         return
     try:
         Diktat(cfg).laufen()
     except Exception:
         logging.exception("Abbruch")
-    finally:
-        ctypes.windll.kernel32.CloseHandle(mutex)
 
 
 if __name__ == "__main__":

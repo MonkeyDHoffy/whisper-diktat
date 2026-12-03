@@ -1,0 +1,4 @@
+# CUDA-Bibliotheken fuer Nvidia-Grafikkarten (Windows). install.ps1 installiert sie automatisch,
+# wenn eine Nvidia-Karte gefunden wird.
+nvidia-cublas-cu12
+nvidia-cudnn-cu12>=9,<10
