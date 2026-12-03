@@ -4,6 +4,8 @@
 
 Lokales Diktieren für Windows und macOS: Taste (oder Maustaste) halten, sprechen, loslassen – der Text landet dort, wo der Cursor steht. Die Erkennung läuft mit Whisper komplett auf dem eigenen Rechner: kein Abo, kein Limit, keine Cloud.
 
+<p align="center"><img src="bedienfenster.png" width="561" alt="Bedienfenster von Whisper-Diktat"></p>
+
 ## So funktioniert es
 
 1. Installieren (siehe unten) – das Bedienfenster öffnet sich, der Punkt oben wird grün, sobald das Modell geladen ist.
