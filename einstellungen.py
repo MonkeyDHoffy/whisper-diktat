@@ -61,13 +61,54 @@ def diktat_starten():
     subprocess.Popen([str(PYTHONW), str(ORDNER / "diktat.py")], cwd=str(ORDNER))
 
 
+APP_ID = "WhisperDiktat.Fenster"
+
+
+def verknuepfungen_anlegen():
+    """Legt Startmenue- und Desktop-Verknuepfung mit der App-Kennung des Fensters an.
+    Nur damit ordnet Windows das Fenster der Verknuepfung zu, und 'An Taskleiste anheften'
+    startet spaeter wirklich dieses Fenster statt des nackten Python."""
+    import os
+    from pathlib import Path
+    try:
+        import pythoncom
+        from win32com.propsys import propsys, pscon
+        from win32com.shell import shell, shellcon
+    except ImportError:
+        return
+    ziele = [
+        Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Whisper-Diktat.lnk",
+        Path(shell.SHGetFolderPath(0, shellcon.CSIDL_DESKTOPDIRECTORY, None, 0)) / "Whisper-Diktat.lnk",
+    ]
+    marke = ORDNER / "verknuepfung.ok"
+    if marke.exists() and all(z.exists() for z in ziele[:1]):
+        return
+    try:
+        for ziel in ziele:
+            link = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None,
+                                              pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
+            link.SetPath(str(PYTHONW))
+            link.SetArguments(f'"{ORDNER / "einstellungen.py"}"')
+            link.SetWorkingDirectory(str(ORDNER))
+            link.SetIconLocation(str(ORDNER / "symbol.ico"), 0)
+            link.SetDescription("Whisper-Diktat")
+            eigenschaften = link.QueryInterface(propsys.IID_IPropertyStore)
+            eigenschaften.SetValue(pscon.PKEY_AppUserModel_ID, propsys.PROPVARIANTType(APP_ID))
+            eigenschaften.Commit()
+            link.QueryInterface(pythoncom.IID_IPersistFile).Save(str(ziel), 0)
+        marke.write_text("")
+    except Exception:
+        pass
+
+
 def schreibe(cfg):
     CONFIG_DATEI.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def main():
     # eigenes Taskleisten-Symbol statt des Python-Symbols
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("WhisperDiktat.Fenster")
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    verknuepfungen_anlegen()
     cfg = lade_config()
     diktat_starten()
 

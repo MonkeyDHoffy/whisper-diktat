@@ -8,3 +8,4 @@ pillow
 # CUDA-Bibliotheken fuer Nvidia-Grafikkarten
 nvidia-cublas-cu12
 nvidia-cudnn-cu12>=9,<10
+pywin32
